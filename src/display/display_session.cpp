@@ -26,19 +26,29 @@ bool DisplaySession::stop(const char* reason) {
 }
 
 bool DisplaySession::run(std::optional<std::string_view> configuration_path) {
-    static_cast<void>(configuration_path);
-    const auto route = display_.current_route();
-    const bool hdmi_ok = display_.hdmi_ready();
-    Receiver receiver{};
-    const auto link = display_.read_receiver(receiver);
-    report_.write("session_probe route=%d hdmi_ready=%d link=%d lanes=%u rate_code=%u\n",
-                  static_cast<int>(route), hdmi_ok ? 1 : 0, static_cast<int>(link),
-                  receiver.lanes, receiver.rate);
-    static_cast<void>(report_.flush());
+    if (display_.current_route() != DisplayRoute::Hdmi)
+        return stop("hdmi_not_selected");
+    if (!display_.hdmi_ready())
+        return stop("unknown_hdmi_baseline");
 
-    SupportedDevices unused_devices{};
-    static_cast<void>(controller_.configure(unused_devices));
-    return stop("probe_only_complete");
+    SupportedDevices devices{};
+    if (!config::DeviceConfiguration::load(report_, configuration_path, devices))
+        return stop("invalid_configuration");
+
+    const auto setup = controller_.configure(devices);
+    if (setup == SetupResult::NormalModeUnconfirmed)
+        return stop("normal_mode_unconfirmed");
+    if (setup == SetupResult::Failed)
+        return stop("controller_setup_failed");
+
+    if (setup == SetupResult::EmptyPort)
+        notify("USB-C configured. Connect your DisplayPort adapter to the front 10Gbps port.");
+
+    const unsigned timeout_seconds = setup == SetupResult::EmptyPort ? 60U : 30U;
+    Receiver receiver{};
+    if (!wait_for_receiver(receiver, timeout_seconds)) return false;
+
+    return activate_usb(receiver);
 }
 
 bool DisplaySession::wait_for_receiver(Receiver& receiver, unsigned timeout_seconds) {
