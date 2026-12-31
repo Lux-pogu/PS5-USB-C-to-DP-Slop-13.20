@@ -1,21 +1,187 @@
 #include "display/display_session.hpp"
 
 #include "config/device_configuration.hpp"
-#include "controller/usb_c_controller.hpp"
+#include "core/file_descriptor.hpp"
 #include "hardware/ps5.hpp"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+
+extern "C" int sceVideoOutSysGetPipelineStatus(void*, void*);
+extern "C" int sceKernelSendNotificationRequest(int, void*, size_t, int);
 
 namespace usbc::display {
 namespace {
 
-using controller::UsbCController;
 using hardware::delay_ms;
 using hardware::monotonic_ms;
-using hardware::notify;
-using hardware::DisplayHardware;
 
 constexpr unsigned TrainingTimeoutSeconds = 10;
 constexpr unsigned ReceiverPollMs = 500;
 constexpr unsigned MonitorPollMs = 1000;
+constexpr unsigned TestMonitorSeconds = 20;
+constexpr unsigned HeartbeatIntervalSeconds = 2;
+
+struct AvQuery {
+    uint32_t port;
+    uint32_t reserved;
+    void* result;
+};
+
+struct EdidQuery {
+    uint64_t port;
+    uint8_t* data;
+    uint8_t* count;
+};
+
+struct PipelineQuery {
+    uint32_t kind;
+    uint32_t reserved1;
+    uint32_t reserved2;
+    uint32_t bytes;
+    uint32_t* reply;
+    uint64_t reserved3;
+};
+
+struct PortState {
+    uint8_t port{};
+    uint8_t connection{};
+    uint8_t type{};
+    uint8_t vconn{};
+    uint8_t power{};
+    uint8_t mux{};
+    uint8_t orientation{};
+    uint8_t alternate_mode{};
+    uint8_t pin_assignment{};
+    uint8_t hotplug_detect{};
+    uint8_t reserved[2]{};
+};
+
+constexpr auto GetConnection = _IOWR(0x9a, 0x20, AvQuery);
+constexpr auto GetEdid = _IOWR(0x9a, 0x2b, EdidQuery);
+constexpr auto GetTraining = _IOWR(0x9a, 0x2d, AvQuery);
+constexpr auto GetPipeline = _IOW(0x82, 0x18, PipelineQuery);
+constexpr auto GetState = _IOWR(0xb9, 13, PortState);
+static_assert(GetConnection == 0xc0109a20UL && GetEdid == 0xc0189a2bUL &&
+              GetTraining == 0xc0109a2dUL && GetPipeline == 0x80208218UL &&
+              sizeof(PortState) == 12 && GetState == 0xc00cb90dUL);
+
+int logged_notify(Report& report, const char* tag, const char* message) {
+    struct Notification {
+        char reserved[45]{};
+        char text[3075]{};
+    } notification;
+    std::snprintf(notification.text, sizeof notification.text, "%s", message);
+    report.write("notify_call=%s\n", tag);
+    static_cast<void>(report.flush());
+    const int rc = sceKernelSendNotificationRequest(0, &notification, sizeof notification, 0);
+    report.write("notify_done=%s rc=0x%08x\n", tag, static_cast<unsigned>(rc));
+    static_cast<void>(report.flush());
+    return rc;
+}
+
+char edid_mfr_char(unsigned code) {
+    return (code >= 1 && code <= 26) ? static_cast<char>('A' + code - 1) : '?';
+}
+
+void log_edid_summary(Report& report, const uint8_t* edid, uint8_t blocks) {
+    if (blocks == 0) return;
+    const unsigned mfr = (static_cast<unsigned>(edid[8]) << 8) | edid[9];
+    const unsigned prod = static_cast<unsigned>(edid[10]) | (static_cast<unsigned>(edid[11]) << 8);
+    char name[14]{};
+    for (unsigned offset = 54; offset <= 108; offset += 18) {
+        if (edid[offset] == 0 && edid[offset + 1] == 0 &&
+            edid[offset + 2] == 0 && edid[offset + 3] == 0xfc) {
+            unsigned out = 0;
+            for (unsigned i = 5; i < 18 && out < 13; ++i) {
+                const uint8_t ch = edid[offset + i];
+                if (ch == 0x0a || ch == 0x00) break;
+                name[out++] = (ch >= 32 && ch <= 126) ? static_cast<char>(ch) : '?';
+            }
+            while (out > 0 && name[out - 1] == ' ') name[--out] = '\0';
+            break;
+        }
+    }
+    report.write("edid blocks=%u mfr=%c%c%c prod=0x%04x name=%s\n",
+                 blocks,
+                 edid_mfr_char((mfr >> 10) & 0x1f),
+                 edid_mfr_char((mfr >> 5) & 0x1f),
+                 edid_mfr_char(mfr & 0x1f),
+                 prod,
+                 name[0] ? name : "none");
+}
+
+void log_hw_state(Report& report, const char* phase, bool include_edid) {
+    alignas(32) uint32_t vflags[8]{UINT32_MAX, UINT32_MAX};
+    const int vrc = sceVideoOutSysGetPipelineStatus(vflags, nullptr);
+    report.write("diag=%s vout rc=%d f=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                 phase, vrc,
+                 vflags[0], vflags[1], vflags[2], vflags[3],
+                 vflags[4], vflags[5], vflags[6], vflags[7]);
+
+    FileDescriptor dce{open("/dev/dce", O_RDONLY)};
+    if (dce.valid()) {
+        alignas(16) uint32_t status[4]{0, UINT32_MAX, UINT32_MAX, 0};
+        const PipelineQuery query{29, 0, 0, sizeof status, status, 0};
+        const int rc = ioctl(dce.get(), GetPipeline, &query);
+        const int err = rc != 0 ? errno : 0;
+        report.write("diag=%s dce rc=%d errno=%d status=%u,%u,%u,%u\n",
+                     phase, rc, err, status[0], status[1], status[2], status[3]);
+    } else {
+        report.write("diag=%s dce open_errno=%d\n", phase, errno);
+    }
+
+    FileDescriptor av{open("/dev/av_control", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+    if (av.valid()) {
+        uint32_t c0 = UINT32_MAX;
+        uint32_t c1 = UINT32_MAX;
+        const AvQuery q0{0, 0, &c0};
+        const AvQuery q1{1, 0, &c1};
+        const int r0 = ioctl(av.get(), GetConnection, &q0);
+        const int r1 = ioctl(av.get(), GetConnection, &q1);
+        report.write("diag=%s av p0_rc=%d p0=%u p1_rc=%d p1=%u\n",
+                     phase, r0, c0, r1, c1);
+        if (r1 == 0 && c1 == 1) {
+            alignas(32) uint32_t tr[16]{};
+            const AvQuery qt{1, 0, tr};
+            const int trc = ioctl(av.get(), GetTraining, &qt);
+            const int terr = trc != 0 ? errno : 0;
+            report.write("diag=%s train rc=%d errno=%d t=%u,%u,%u,%u,%u,%u\n",
+                         phase, trc, terr, tr[0], tr[1], tr[2], tr[3], tr[4], tr[5]);
+            if (include_edid) {
+                alignas(32) uint8_t edid_blocks[1024]{};
+                uint8_t block_count = 0;
+                const EdidQuery qe{1, edid_blocks, &block_count};
+                const int erc = ioctl(av.get(), GetEdid, &qe);
+                const int eerr = erc != 0 ? errno : 0;
+                report.write("diag=%s edid_rc=%d errno=%d blocks=%u\n",
+                             phase, erc, eerr, block_count);
+                if (erc == 0 && block_count > 0 && block_count <= 4)
+                    log_edid_summary(report, edid_blocks, block_count);
+            }
+        }
+    } else {
+        report.write("diag=%s av open_errno=%d\n", phase, errno);
+    }
+
+    FileDescriptor usbc{open("/dev/usbc", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+    if (usbc.valid()) {
+        PortState state{};
+        const int rc = ioctl(usbc.get(), GetState, &state);
+        const int err = rc != 0 ? errno : 0;
+        report.write("diag=%s usbc rc=%d errno=%d conn=%u type=%u vconn=%u power=%u mux=%u orient=%u alt=%u pin=%u hpd=%u\n",
+                     phase, rc, err, state.connection, state.type, state.vconn,
+                     state.power, state.mux, state.orientation, state.alternate_mode,
+                     state.pin_assignment, state.hotplug_detect);
+    } else {
+        report.write("diag=%s usbc open_errno=%d\n", phase, errno);
+    }
+    static_cast<void>(report.flush());
+}
 
 } // namespace
 
@@ -42,11 +208,17 @@ bool DisplaySession::run(std::optional<std::string_view> configuration_path) {
         return stop("controller_setup_failed");
 
     if (setup == SetupResult::EmptyPort)
-        notify("USB-C configured. Connect your DisplayPort adapter to the front 10Gbps port.");
+        static_cast<void>(logged_notify(report_, "empty_port",
+            "USB-C configured. Connect your DisplayPort adapter to the front 10Gbps port."));
 
     const unsigned timeout_seconds = setup == SetupResult::EmptyPort ? 60U : 30U;
     Receiver receiver{};
     if (!wait_for_receiver(receiver, timeout_seconds)) return false;
+
+    report_.write("receiver_ready lanes=%u rate=%u\n",
+                  static_cast<unsigned>(receiver.lanes),
+                  static_cast<unsigned>(receiver.rate));
+    log_hw_state(report_, "before_switch", true);
 
     return activate_usb(receiver);
 }
@@ -97,30 +269,49 @@ bool DisplaySession::activate_usb(const Receiver& receiver) {
 
     const int result = display_.select_route(DisplayRoute::UsbC);
     report_.write("request=usb_c result=0x%08x\n", static_cast<unsigned>(result));
-    if (wait_for_route(DisplayRoute::UsbC)) return monitor_usb();
+    static_cast<void>(report_.flush());
+    log_hw_state(report_, "after_switch_0ms", false);
 
+    if (wait_for_route(DisplayRoute::UsbC)) {
+        log_hw_state(report_, "after_route_confirmed", false);
+        return monitor_usb();
+    }
+
+    log_hw_state(report_, "route_confirm_failed", false);
     restore_hdmi();
     return stop("usb_c_selection_failed");
 }
 
 bool DisplaySession::monitor_usb() {
-    report_.write("state=monitoring_usb_c\n");
+    report_.write("state=monitoring_usb_c diag_limit_s=%u\n", TestMonitorSeconds);
     static_cast<void>(report_.flush());
-    notify("USB-C selected. Monitoring the display link.");
+    static_cast<void>(logged_notify(report_, "monitoring",
+        "USB-C selected. Monitoring the display link."));
 
     constexpr unsigned UnreadySampleLimit = TrainingTimeoutSeconds * 1000 / MonitorPollMs;
     unsigned unready_samples = 0;
-    for (;;) {
+    bool timed_out = true;
+    for (unsigned elapsed = 1; elapsed <= TestMonitorSeconds; ++elapsed) {
         if (!delay_ms(MonitorPollMs)) return stop("monitor_wait_failed");
         if (display_.current_route() == DisplayRoute::Hdmi) {
-            report_.write("monitor=finished reason=hdmi_already_selected\n");
+            report_.write("monitor=finished reason=hdmi_already_selected sec=%u\n", elapsed);
+            log_hw_state(report_, "hdmi_already_selected", false);
             return true;
         }
 
         Receiver current{};
         const auto link = display_.read_receiver(current);
+        if (elapsed % HeartbeatIntervalSeconds == 0) {
+            report_.write("heartbeat sec=%u link=%d lanes=%u rate=%u\n",
+                          elapsed, static_cast<int>(link),
+                          static_cast<unsigned>(current.lanes),
+                          static_cast<unsigned>(current.rate));
+            log_hw_state(report_, "heartbeat", false);
+        }
+
         if (link == LinkState::Disconnected) {
-            report_.write("recovery_reason=usb_c_disconnected\n");
+            report_.write("recovery_reason=usb_c_disconnected sec=%u\n", elapsed);
+            timed_out = false;
             break;
         }
         if (link == LinkState::Ready && current.valid()) {
@@ -129,10 +320,12 @@ bool DisplaySession::monitor_usb() {
         }
 
         if (++unready_samples >= UnreadySampleLimit) {
-            report_.write("recovery_reason=usb_c_link_failed\n");
+            report_.write("recovery_reason=usb_c_link_failed sec=%u\n", elapsed);
+            timed_out = false;
             break;
         }
     }
+    if (timed_out) report_.write("recovery_reason=diag_timeout_%us\n", TestMonitorSeconds);
     return restore_hdmi();
 }
 
@@ -141,8 +334,9 @@ bool DisplaySession::restore_hdmi() {
     const bool restored = wait_for_route(DisplayRoute::Hdmi);
     report_.write("request=hdmi result=0x%08x recovery=%s\n",
                   static_cast<unsigned>(result), restored ? "verified" : "unconfirmed");
-    static_cast<void>(report_.flush());
-    notify(restored ? "HDMI selected." : "HDMI recovery unconfirmed. Check the payload report.");
+    log_hw_state(report_, "after_hdmi", false);
+    static_cast<void>(logged_notify(report_, "restore_hdmi",
+        restored ? "HDMI selected." : "HDMI recovery unconfirmed. Check the payload report."));
     return restored;
 }
 
