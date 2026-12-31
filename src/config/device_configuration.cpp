@@ -28,7 +28,11 @@ constexpr SupportedDevices ReferenceDevices{
         {0x05e3, 0x0000, 0xffff, 0, 0},
     },
 };
-constexpr SupportedDevice DefaultAdapter{0x057e, 0x2003, 0x2003, 0, 0};
+// Anker 6-in-1 USB-C hub (Steam Deck edition). PD identity read from its
+// own ID Header / Product VDOs (id_header=0x6c60048d, product=0x52120100),
+// via /sys/class/typec on a rooted Pixel 9 Pro XL - not the 05e3:0626
+// Genesys Logic ID the same hub reports for its separate USB data chip.
+constexpr SupportedDevice DefaultAdapter{0x048d, 0x5212, 0x5212, 0, 0};
 
 bool read_configuration(Report& report, std::string_view path,
                         std::array<char, MaxConfigBytes + 1>& buffer,
@@ -136,7 +140,7 @@ bool DeviceConfiguration::load(Report& report, std::optional<std::string_view> p
     auto configured = ReferenceDevices;
     if (!path) {
         configured.entries[configured.count++] = DefaultAdapter;
-        report.write("configuration=builtin adapter=057e:2003\n");
+        report.write("configuration=builtin adapter=048d:5212\n");
         devices = configured;
         return true;
     }
