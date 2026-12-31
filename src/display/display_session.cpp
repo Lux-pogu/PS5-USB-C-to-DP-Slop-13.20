@@ -1,6 +1,7 @@
 #include "display/display_session.hpp"
 
 #include "config/device_configuration.hpp"
+#include "controller/usb_c_controller.hpp"
 #include "core/file_descriptor.hpp"
 #include "hardware/ps5.hpp"
 
