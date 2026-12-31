@@ -1,0 +1,71 @@
+name: Build PS5 USB-C to DP
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies and LLVM 20
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip make lsb-release software-properties-common gnupg
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 20
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20
+          clang-20 --version
+          llvm-readelf-20 --version
+
+      - name: Install ps5-payload-sdk v0.42
+        run: |
+          curl -fsSL -o /tmp/ps5-payload-sdk.zip \
+            https://github.com/ps5-payload-dev/sdk/releases/download/v0.42/ps5-payload-sdk.zip
+          sudo mkdir -p /opt/ps5-sdk-extract
+          sudo unzip -q /tmp/ps5-payload-sdk.zip -d /opt/ps5-sdk-extract
+          if [ -d /opt/ps5-sdk-extract/ps5-payload-sdk ]; then
+            sudo mv /opt/ps5-sdk-extract/ps5-payload-sdk /opt/ps5-payload-sdk
+          else
+            sudo mv /opt/ps5-sdk-extract /opt/ps5-payload-sdk
+          fi
+          ls -la /opt/ps5-payload-sdk
+
+      - name: Build payload
+        env:
+          PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+        run: |
+          make PS5_PAYLOAD_SDK="$PS5_PAYLOAD_SDK" all
+
+      - name: Verify ELF links libSceVideoOut.sprx
+        run: |
+          ELF="$(find . -maxdepth 3 -name 'ps5-usbc-dp.elf' | head -n 1)"
+          test -n "$ELF"
+          echo "Found ELF: $ELF"
+          llvm-readelf-20 -d "$ELF" | tee /tmp/readelf.txt
+          grep -q "libSceVideoOut.sprx" /tmp/readelf.txt
+
+      - name: Package release artifact
+        run: |
+          mkdir -p dist
+          ELF="$(find . -maxdepth 3 -name 'ps5-usbc-dp.elf' | head -n 1)"
+          cp "$ELF" dist/ps5-usbc-dp.elf
+          [ -f ps5-usbc-dp.conf ] && cp ps5-usbc-dp.conf dist/ps5-usbc-dp.conf || true
+          [ -f README.md ] && cp README.md dist/README.md || true
+          (cd dist && sha256sum * > SHA256SUMS)
+          ls -la dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS5-USB-C-DP-13.42-probe
+          path: dist/
