@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
+#include <new>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
 
 extern "C" int sceVideoOutSysGetPipelineStatus(void*, void*);
 extern "C" int sceKernelSendNotificationRequest(int, void*, size_t, int);
@@ -184,6 +187,114 @@ void log_hw_state(Report& report, const char* phase, bool include_edid) {
     static_cast<void>(report.flush());
 }
 
+constexpr size_t MaxMsgbufSize = 1024 * 1024;
+
+struct MsgbufSnapshot {
+    std::unique_ptr<char[]> data;
+    size_t size = 0;
+};
+
+MsgbufSnapshot read_msgbuf() {
+    MsgbufSnapshot snap;
+    size_t size = 0;
+    if (sysctlbyname("kern.msgbuf", nullptr, &size, nullptr, 0) != 0 ||
+        size == 0 || size > MaxMsgbufSize)
+        return snap;
+    std::unique_ptr<char[]> buf{new (std::nothrow) char[size]};
+    if (!buf) return snap;
+    size_t read_size = size;
+    if (sysctlbyname("kern.msgbuf", buf.get(), &read_size, nullptr, 0) != 0 ||
+        read_size == 0 || read_size > size)
+        return snap;
+    snap.data = std::move(buf);
+    snap.size = read_size;
+    return snap;
+}
+
+std::string_view trim_nulls_end(const MsgbufSnapshot& snap) {
+    if (!snap.data) return {};
+    size_t len = snap.size;
+    while (len > 0 && (snap.data[len - 1] == '\0' || snap.data[len - 1] == '\n' || snap.data[len - 1] == '\r'))
+        --len;
+    return {snap.data.get(), len};
+}
+
+void write_sanitized_line(Report& report, const char* tag, std::string_view line) {
+    char out[241]{};
+    size_t n = 0;
+    for (char ch : line) {
+        if (n >= sizeof(out) - 1) break;
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (u == '\r' || u == '\n') continue;
+        out[n++] = (u >= 32 && u <= 126) ? ch : '.';
+    }
+    if (n > 0) report.write("klog_%s=%s\n", tag, out);
+}
+
+void log_new_klog(Report& report, const char* tag, const MsgbufSnapshot& before, const MsgbufSnapshot& after) {
+    const std::string_view b = trim_nulls_end(before);
+    const std::string_view a = trim_nulls_end(after);
+    if (a.empty()) {
+        report.write("klog_%s_status=unavailable\n", tag);
+        return;
+    }
+
+    size_t start = a.size();
+    if (b.empty()) {
+        start = a.size() > 2048 ? a.size() - 2048 : 0;
+    } else if (a.size() >= b.size() && a.substr(0, b.size()) == b) {
+        start = b.size();
+    } else {
+        // Circular buffer rolled: match the trailing anchor of `before` inside `after`.
+        const size_t anchor_len = b.size() > 128 ? 128 : b.size();
+        const std::string_view anchor = b.substr(b.size() - anchor_len);
+        const size_t found = a.rfind(anchor);
+        if (found != std::string_view::npos)
+            start = found + anchor_len;
+        else
+            start = a.size() > 4096 ? a.size() - 4096 : 0;
+    }
+
+    if (start >= a.size()) {
+        report.write("klog_%s_new_bytes=0\n", tag);
+        static_cast<void>(report.flush());
+        return;
+    }
+
+    std::string_view diff = a.substr(start);
+    report.write("klog_%s_new_bytes=%zu\n", tag, diff.size());
+    unsigned emitted = 0;
+    constexpr unsigned MaxLines = 60;
+    while (!diff.empty() && emitted < MaxLines) {
+        const size_t nl = diff.find('\n');
+        const std::string_view line = (nl == std::string_view::npos) ? diff : diff.substr(0, nl);
+        if (!line.empty()) {
+            write_sanitized_line(report, tag, line);
+            ++emitted;
+        }
+        if (nl == std::string_view::npos) break;
+        diff.remove_prefix(nl + 1);
+    }
+    if (!diff.empty()) report.write("klog_%s_truncated=1\n", tag);
+    static_cast<void>(report.flush());
+}
+
+void log_full_training(Report& report, const char* tag) {
+    FileDescriptor av{open("/dev/av_control", O_RDONLY | O_NONBLOCK | O_NOFOLLOW)};
+    if (!av.valid()) return;
+    alignas(32) uint32_t tr[16]{};
+    const AvQuery qt{1, 0, tr};
+    if (ioctl(av.get(), GetTraining, &qt) == 0) {
+        report.write("train16_%s=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+                     tag, tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6], tr[7],
+                     tr[8], tr[9], tr[10], tr[11], tr[12], tr[13], tr[14], tr[15]);
+        static_cast<void>(report.flush());
+    }
+}
+
+MsgbufSnapshot g_klog_start;
+MsgbufSnapshot g_klog_before_switch;
+
 } // namespace
 
 bool DisplaySession::stop(const char* reason) {
@@ -201,6 +312,9 @@ bool DisplaySession::run(std::optional<std::string_view> configuration_path) {
     SupportedDevices devices{};
     if (!config::DeviceConfiguration::load(report_, configuration_path, devices))
         return stop("invalid_configuration");
+
+    g_klog_start = read_msgbuf();
+    report_.write("klog_start_bytes=%zu\n", g_klog_start.size);
 
     const auto setup = controller_.configure(devices);
     if (setup == SetupResult::NormalModeUnconfirmed)
@@ -220,6 +334,9 @@ bool DisplaySession::run(std::optional<std::string_view> configuration_path) {
                   static_cast<unsigned>(receiver.lanes),
                   static_cast<unsigned>(receiver.rate));
     log_hw_state(report_, "before_switch", true);
+    log_full_training(report_, "before_switch");
+    g_klog_before_switch = read_msgbuf();
+    log_new_klog(report_, "setup", g_klog_start, g_klog_before_switch);
 
     return activate_usb(receiver);
 }
@@ -275,6 +392,9 @@ bool DisplaySession::activate_usb(const Receiver& receiver) {
 
     if (wait_for_route(DisplayRoute::UsbC)) {
         log_hw_state(report_, "after_route_confirmed", false);
+        log_full_training(report_, "after_switch");
+        const auto after_switch = read_msgbuf();
+        log_new_klog(report_, "switch", g_klog_before_switch, after_switch);
         return monitor_usb();
     }
 
@@ -336,6 +456,8 @@ bool DisplaySession::restore_hdmi() {
     report_.write("request=hdmi result=0x%08x recovery=%s\n",
                   static_cast<unsigned>(result), restored ? "verified" : "unconfirmed");
     log_hw_state(report_, "after_hdmi", false);
+    const auto after_hdmi = read_msgbuf();
+    log_new_klog(report_, "hdmi", g_klog_before_switch, after_hdmi);
     static_cast<void>(logged_notify(report_, "restore_hdmi",
         restored ? "HDMI selected." : "HDMI recovery unconfirmed. Check the payload report."));
     return restored;
