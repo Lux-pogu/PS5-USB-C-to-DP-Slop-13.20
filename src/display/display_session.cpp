@@ -13,8 +13,6 @@ using hardware::monotonic_ms;
 using hardware::notify;
 using hardware::DisplayHardware;
 
-constexpr unsigned AttachTimeoutSeconds = 180;
-constexpr unsigned ConnectedTimeoutSeconds = 30;
 constexpr unsigned TrainingTimeoutSeconds = 10;
 constexpr unsigned ReceiverPollMs = 500;
 constexpr unsigned MonitorPollMs = 1000;
@@ -28,51 +26,19 @@ bool DisplaySession::stop(const char* reason) {
 }
 
 bool DisplaySession::run(std::optional<std::string_view> configuration_path) {
+    static_cast<void>(configuration_path);
     const auto route = display_.current_route();
+    const bool hdmi_ok = display_.hdmi_ready();
     Receiver receiver{};
-
-    // A second run can adopt an existing link without disturbing negotiation.
-    if (route == DisplayRoute::UsbC) return monitor_usb();
-    if (route != DisplayRoute::Hdmi || !display_.hdmi_ready())
-        return stop("unknown_hdmi_baseline");
-
     const auto link = display_.read_receiver(receiver);
-    if (link == LinkState::Error) return stop("receiver_read_failed");
-    unsigned timeout_seconds = TrainingTimeoutSeconds;
+    report_.write("session_probe route=%d hdmi_ready=%d link=%d lanes=%u rate_code=%u\n",
+                  static_cast<int>(route), hdmi_ok ? 1 : 0, static_cast<int>(link),
+                  receiver.lanes, receiver.rate);
+    static_cast<void>(report_.flush());
 
-    // Registration is needed only without a link. An in-progress negotiation
-    // gets time to finish before we consider the attempt unsuccessful.
-    if (link == LinkState::Disconnected) {
-        SupportedDevices devices{};
-        if (!config::DeviceConfiguration::load(report_, configuration_path, devices))
-            return stop("invalid_configuration");
-        report_.write("configured_devices=%u\n", devices.count);
-        if (!report_.flush()) return stop("report_write_failed");
-
-        switch (controller_.configure(devices)) {
-            case SetupResult::Failed:
-                return stop("controller_setup_failed");
-            case SetupResult::NormalModeUnconfirmed:
-                notify("USB-C normal mode unconfirmed. Check the payload report.");
-                return stop("normal_mode_unconfirmed");
-            case SetupResult::EmptyPort:
-                timeout_seconds = AttachTimeoutSeconds;
-                notify("Connect the USB-C display adapter now.");
-                break;
-            case SetupResult::AdapterAttached:
-                timeout_seconds = ConnectedTimeoutSeconds;
-                notify("Keep the USB-C adapter connected. Waiting for DisplayPort.");
-                break;
-            case SetupResult::LinkTraining:
-                timeout_seconds = ConnectedTimeoutSeconds;
-                break;
-        }
-    }
-
-    if (!wait_for_receiver(receiver, timeout_seconds)) return false;
-    report_.write("display=valid lanes=%u rate_code=%u\n", receiver.lanes, receiver.rate);
-    if (!delay_ms(ReceiverPollMs)) return stop("receiver_wait_failed");
-    return activate_usb(receiver);
+    SupportedDevices unused_devices{};
+    static_cast<void>(controller_.configure(unused_devices));
+    return stop("probe_only_complete");
 }
 
 bool DisplaySession::wait_for_receiver(Receiver& receiver, unsigned timeout_seconds) {
@@ -121,12 +87,8 @@ bool DisplaySession::activate_usb(const Receiver& receiver) {
 
     const int result = display_.select_route(DisplayRoute::UsbC);
     report_.write("request=usb_c result=0x%08x\n", static_cast<unsigned>(result));
-    // Trust the observed route even if the request reported an error. The
-    // monitor allows the link to retrain after the output transition.
     if (wait_for_route(DisplayRoute::UsbC)) return monitor_usb();
 
-    // Even a failed request may have changed the route. Always recover once a
-    // USB-C selection has been attempted, regardless of its return code.
     restore_hdmi();
     return stop("usb_c_selection_failed");
 }
@@ -152,13 +114,10 @@ bool DisplaySession::monitor_usb() {
             break;
         }
         if (link == LinkState::Ready && current.valid()) {
-            // A new EDID, lane count or link rate is fine while the link works.
             unready_samples = 0;
             continue;
         }
 
-        // Display-mode changes can briefly interrupt training or readback.
-        // Recover only if the link fails to become usable within this window.
         if (++unready_samples >= UnreadySampleLimit) {
             report_.write("recovery_reason=usb_c_link_failed\n");
             break;
@@ -169,8 +128,6 @@ bool DisplaySession::monitor_usb() {
 
 bool DisplaySession::restore_hdmi() {
     const int result = display_.select_route(DisplayRoute::Hdmi);
-    // Read back even after a failed call: hardware state is more useful than
-    // the acknowledgement when deciding whether recovery actually completed.
     const bool restored = wait_for_route(DisplayRoute::Hdmi);
     report_.write("request=hdmi result=0x%08x recovery=%s\n",
                   static_cast<unsigned>(result), restored ? "verified" : "unconfirmed");
